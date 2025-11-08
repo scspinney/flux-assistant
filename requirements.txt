@@ -11,3 +11,4 @@ openai
 python-dotenv
 pandas
 matplotlib
+pybids==0.15.2

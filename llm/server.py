@@ -1,40 +1,104 @@
 #!/usr/bin/env python3
 """
 Flux-Assistant (BIDS-aware edition)
------------------------------------
-FastAPI-based backend that connects OpenAI reasoning with local BIDS dataset tools.
-Supports tool chaining, visualization, and data-aware responses.
+FastAPI backend that connects OpenAI function-calling with local BIDS tools.
+
+Includes:
+- LLM-based visualization intent classifier
+- Strict routing: visualization queries expose ONLY visualize tools
+- Complete structured logging with json-safe conversion
+- Diagnostics/logs endpoints
 """
 
-import os, importlib, inspect, json, traceback
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import re
+import time
+import traceback
+import uuid
 from pathlib import Path
-import pandas as pd
-import numpy as np
-from fastapi import FastAPI, HTTPException
+from typing import Any, Dict, List, Tuple
+
+import numpy as np  # noqa: F401
+import pandas as pd  # noqa: F401
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from openai import OpenAI
+from openai import OpenAI, BadRequestError
 
-# ───────────────────────────────────────────────
-# JSON serialization helper
-# ───────────────────────────────────────────────
-def safe_json_dumps(obj, **kwargs):
-    """Safely dump objects containing numpy or pandas types to JSON."""
-    def convert(o):
-        if isinstance(o, (np.integer, np.int64)):
-            return int(o)
-        if isinstance(o, (np.floating, np.float32, np.float64)):
-            return float(o)
-        if isinstance(o, (np.ndarray,)):
-            return o.tolist()
-        return str(o)
-    return json.dumps(obj, default=convert, **kwargs)
+# ---------------------------------------------------------
+# Config
+# ---------------------------------------------------------
+API_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    raise RuntimeError("❌ Missing OPENAI_API_KEY")
 
-# ───────────────────────────────────────────────
-# 1. Setup
-# ───────────────────────────────────────────────
-app = FastAPI(title="Flux-Assistant API", version="0.4")
+BIDS_ROOT = Path(os.getenv("BIDS_ROOT", "/bids"))
+client = OpenAI(api_key=OPENAI_API_KEY)
 
+LOG_FILE = "/tmp/flux-assistant.log"
+
+
+# ---------------------------------------------------------
+# JSON-safe conversion
+# ---------------------------------------------------------
+def json_safe(obj: Any):
+    """Convert any object (including OpenAI SDK classes) into JSON-safe structures."""
+    try:
+        json.dumps(obj)
+        return obj
+    except Exception:
+        if isinstance(obj, dict):
+            return {k: json_safe(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [json_safe(x) for x in obj]
+        if hasattr(obj, "__dict__"):
+            return json_safe(obj.__dict__)
+        return str(obj)
+
+
+# ---------------------------------------------------------
+# Structured logging
+# ---------------------------------------------------------
+def jlog(event: str, request_id: str, **fields):
+    record = {"ts": time.time(), "level": "INFO", "event": event, "request_id": request_id, **fields}
+    safe_record = json_safe(record)
+    line = json.dumps(safe_record, ensure_ascii=False)
+    print(line)
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def jerr(event: str, request_id: str, error: str, **fields):
+    record = {
+        "ts": time.time(),
+        "level": "ERROR",
+        "event": event,
+        "request_id": request_id,
+        "error": error,
+        **fields,
+    }
+    safe_record = json_safe(record)
+    line = json.dumps(safe_record, ensure_ascii=False)
+    print(line)
+    try:
+        with open(LOG_FILE, "a") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------
+# FastAPI init
+# ---------------------------------------------------------
+app = FastAPI(title="Flux-Assistant API", version="1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -42,342 +106,321 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-if not OPENAI_API_KEY:
-    raise RuntimeError("❌ Missing OPENAI_API_KEY environment variable")
 
-BIDS_ROOT = Path(os.getenv("BIDS_ROOT", "/bids"))
-client = OpenAI(api_key=OPENAI_API_KEY)
+# ---------------------------------------------------------
+# Load tools
+# ---------------------------------------------------------
+import tools  # noqa: E402
 
-# ───────────────────────────────────────────────
-# 2. Dynamic tool loading
-# ───────────────────────────────────────────────
-TOOLS = {}
-TOOLS_DIR = Path(__file__).parent / "tools"
 
-def load_tools():
-    """Dynamically import all callable functions from /tools."""
-    global TOOLS
-    if not TOOLS_DIR.exists():
-        print(f"⚠️ No tools directory found at {TOOLS_DIR}")
-        return
-    for tool_file in TOOLS_DIR.glob("*.py"):
-        mod = importlib.import_module(f"tools.{tool_file.stem}")
-        for name, fn in inspect.getmembers(mod, inspect.isfunction):
-            TOOLS[name] = fn
-    print(f"🔧 Loaded {len(TOOLS)} tools: {list(TOOLS.keys())}")
+def _import_all_tools() -> Dict[str, str]:
+    results: Dict[str, str] = {}
+    tools_path = Path(tools.__file__).parent
+    for py in tools_path.glob("*.py"):
+        if py.name == "__init__.py":
+            continue
+        try:
+            importlib.import_module(f"tools.{py.stem}")
+            results[py.name] = "ok"
+        except Exception as e:
+            results[py.name] = f"error: {e}"
+    return results
 
-load_tools()
 
-def build_function_specs():
-    """Generate OpenAI-compatible tool specifications for auto function-calling."""
-    specs = []
-    for name, fn in TOOLS.items():
-        specs.append({
-            "type": "function",
-            "function": {
-                "name": name,
-                "description": f"Run the local {name} tool on the BIDS dataset.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "args": {
-                            "type": "object",
-                            "description": "Optional arguments for the tool."
-                        }
-                    },
-                    "required": []
-                }
+import_results = _import_all_tools()
+TOOL_REGISTRY = tools.TOOL_REGISTRY
+
+jlog("tools_loaded", "-", count=len(TOOL_REGISTRY), import_results=import_results)
+
+# Optional visualization router: prefer unified visualize.py, fall back to visualize_participants.py
+_router_registered = False
+for mod_name in ("tools.visualize", "tools.visualize_participants"):
+    if _router_registered:
+        break
+    try:
+        mod = importlib.import_module(mod_name)
+        if hasattr(mod, "router"):
+            app.include_router(mod.router, prefix="")
+            _router_registered = True
+            jlog("visualize_router_registered", "-", status="ok", module=mod_name)
+    except Exception as e:
+        jerr("visualize_router_fail", "-", error=f"{mod_name}: {e}")
+
+# ---------------------------------------------------------
+# Guards / env
+# ---------------------------------------------------------
+def _env() -> Dict[str, str]:
+    return {"BIDS_ROOT": str(BIDS_ROOT)}
+
+
+# ---------------------------------------------------------
+# Intent: visualization vs normal
+# ---------------------------------------------------------
+def _llm_decides_visual(text: str) -> bool:
+    """Uses LLM to classify visualization intent; falls back to regex on failure."""
+    try:
+        cls = client.chat.completions.create(
+            model="gpt-4o-mini",
+            temperature=0,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an intent classifier. "
+                        "Output ONLY one word: 'visualize' if the user wants a plot; "
+                        "'no_visualize' otherwise. "
+                        "If asking ABOUT plots, answer 'no_visualize'."
+                    ),
+                },
+                {"role": "user", "content": text},
+            ],
+        )
+        result = (cls.choices[0].message.content or "").strip().lower()
+        return result == "visualize"
+    except Exception as e:
+        jerr("intent_decision_failed", "-", error=str(e))
+        return bool(re.search(r"\b(plot|graph|visuali[sz]e|chart|draw|figure|histogram)\b", text.lower()))
+
+
+def _is_visual_tool(name: str) -> bool:
+    """Accept unified 'visualize' and any 'visualize_*' tools."""
+    return name == "visualize" or name.startswith("visualize_")
+
+
+# ---------------------------------------------------------
+# Eligible tool selection (strict routing)
+# ---------------------------------------------------------
+def _eligible_tools(user_text: str) -> Tuple[Dict[str, Dict[str, Any]], bool]:
+    wants_visual = _llm_decides_visual(user_text)
+    out: Dict[str, Dict[str, Any]] = {}
+
+    for name, meta in TOOL_REGISTRY.items():
+        # Apply guard if present
+        guard_ok = True
+        if callable(meta.get("guard")):
+            try:
+                guard_ok = bool(meta["guard"](_env()))
+            except Exception:
+                guard_ok = False
+        if not guard_ok:
+            continue
+
+        if wants_visual:
+            # Show ONLY visualization tools
+            if _is_visual_tool(name):
+                out[name] = meta
+        else:
+            # Exclude visualization tools on non-visual queries
+            if not _is_visual_tool(name):
+                out[name] = meta
+
+    return out, wants_visual
+
+
+# ---------------------------------------------------------
+# Tool spec builder for OpenAI
+# ---------------------------------------------------------
+def _to_openai_tool_specs(registry_subset: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    specs: List[Dict[str, Any]] = []
+    for name, meta in registry_subset.items():
+        specs.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": meta.get("description", f"{name} tool"),
+                    "parameters": meta.get("parameters", {"type": "object", "properties": {}, "required": []}),
+                    "strict": True,
+                },
             }
-        })
+        )
     return specs
 
-# ───────────────────────────────────────────────
-# 3. Register tool-specific FastAPI routers
-# ───────────────────────────────────────────────
-try:
-    from tools import visualize_participants
-    app.include_router(visualize_participants.router, prefix="")
-except Exception:
-    print("⚠️ visualize_participants router not found (non-fatal)")
 
-# ───────────────────────────────────────────────
-# 4. Models
-# ───────────────────────────────────────────────
+# ---------------------------------------------------------
+# Models
+# ---------------------------------------------------------
 class ChatRequest(BaseModel):
     message: str
-    history: list[dict] | None = None  # [{"role": "user", "content": "..."}]
+    history: List[Dict[str, Any]] | None = None
 
-# ───────────────────────────────────────────────
-# 5. Utility BIDS helpers
-# ───────────────────────────────────────────────
-def list_subjects():
-    return sorted([p.name for p in BIDS_ROOT.glob("sub-*") if p.is_dir()])
 
-def count_participants():
-    tsv = BIDS_ROOT / "participants.tsv"
-    if not tsv.exists():
-        return f"No participants.tsv found in {BIDS_ROOT}"
-    df = pd.read_csv(tsv, sep="\t")
-    return f"Dataset contains {len(df)} participants."
-
-def list_modalities(sub=None):
-    target = BIDS_ROOT / (sub or "sub-001")
-    if not target.exists():
-        return f"Subject {sub} not found."
-    mods = [p.name for p in target.glob("*") if p.is_dir()]
-    return f"Modalities for {target.name}: {', '.join(mods)}."
-
-def summarize_bids():
-    subs = list_subjects()
-    n = len(subs)
-    example = subs[0] if n else "N/A"
-    summary = f"{n} subjects detected. Example: {example}. "
-    tsv = BIDS_ROOT / "participants.tsv"
-    if tsv.exists():
-        df = pd.read_csv(tsv, sep="\t")
-        summary += f"participants.tsv columns: {', '.join(df.columns)}"
-    return summary
-
-# ───────────────────────────────────────────────
-# 6. API Routes
-# ───────────────────────────────────────────────
-@app.get("/")
-def root():
-    """Root health check."""
+# ---------------------------------------------------------
+# Diagnostics endpoints
+# ---------------------------------------------------------
+@app.get("/diagnostics")
+def diagnostics():
     return {
-        "status": "Flux-Assistant running",
         "bids_root": str(BIDS_ROOT),
-        "tools": list(TOOLS.keys())
+        "n_tools": len(TOOL_REGISTRY),
+        "tools": sorted(list(TOOL_REGISTRY.keys())),
+        "import_results": import_results,
     }
 
-@app.get("/healthz")
-def health():
-    return {
-        "status": "ok",
-        "bids_root": str(BIDS_ROOT),
-        "exists": BIDS_ROOT.exists(),
-        "tools": list(TOOLS.keys())
-    }
 
-@app.get("/tools")
-def list_tools():
-    return {"available_tools": list(TOOLS.keys())}
+@app.get("/logs")
+def get_logs():
+    try:
+        with open(LOG_FILE) as f:
+            lines = f.readlines()[-300:]
+        return {"lines": lines}
+    except FileNotFoundError:
+        return {"lines": []}
 
-# @app.post("/chat")
-# def chat(req: ChatRequest):
-#     """
-#     Handles natural-language queries via OpenAI function-calling,
-#     executes local BIDS tools, and performs a reasoning follow-up.
-#     """
-#     message = req.message.strip()
-#     if not message:
-#         raise HTTPException(status_code=400, detail="Message cannot be empty")
 
-#     try:
-#         # 1️⃣ Build LLM input
-#         function_specs = build_function_specs()
-#         messages = [{
-#             "role": "system",
-#             "content": (
-#                 "You are the Flux-Assistant integrated in the BIDS-Flux Dash app. "
-#                 "You have access to local Python tools for inspecting BIDS datasets. "
-#                 "When the user asks about data, use these tools as needed. "
-#                 "If multiple tools are relevant, call them sequentially. "
-#                 "If a tool returns an image_base64 field, include that image inline in your final response."
-#             ),
-#         }]
-#         if req.history:
-#             messages.extend(req.history)
-#         messages.append({"role": "user", "content": message})
-
-#         # 2️⃣ First reasoning pass
-#         completion = client.chat.completions.create(
-#             model="gpt-4o-mini",
-#             messages=messages,
-#             tools=function_specs,
-#             tool_choice="auto",
-#             temperature=0.4,
-#         )
-
-#         choice = completion.choices[0]
-#         msg = choice.message
-
-#         print("───────────────────────────────────────────────")
-#         print("🧠 RAW MODEL RESPONSE (FIRST PASS):")
-#         print(json.dumps(choice.to_dict(), indent=2)[:4000])
-#         print("───────────────────────────────────────────────")
-
-#         # 3️⃣ Tool execution
-#         tool_outputs = []
-#         if msg.tool_calls:
-#             for call in msg.tool_calls:
-#                 try:
-#                     name = call.function.name
-#                     args = json.loads(call.function.arguments or "{}")
-#                     fn = TOOLS.get(name)
-#                     if not fn:
-#                         continue
-#                     print(f"⚙️ Model invoked tool: {name}")
-
-#                     # visualize_participants special case
-#                     try:
-#                         if name == "visualize_participants":
-#                             from tools.visualize_participants import ParticipantData
-#                             tsv = BIDS_ROOT / "participants.tsv"
-#                             if tsv.exists():
-#                                 df = pd.read_csv(tsv, sep="\t")
-#                                 ages = df["age"].astype(float).tolist() if "age" in df.columns else list(range(10, 10 + len(df)))
-#                                 ids = df["participant_id"].astype(str).tolist() if "participant_id" in df.columns else [f"sub-{i+1:03}" for i in range(len(ages))]
-#                             else:
-#                                 ages, ids = [10, 12, 14, 16], ["sub1", "sub2", "sub3", "sub4"]
-#                             payload = ParticipantData(ages=ages, ids=ids)
-#                             result = fn(payload)
-#                         else:
-#                             result = fn(BIDS_ROOT, **args.get("args", {}))
-#                     except TypeError:
-#                         result = fn(BIDS_ROOT)
-
-#                     print("🧩 Raw result from tool:", str(result)[:400])
-
-#                     # Use safe JSON dump to handle numpy types
-#                     if isinstance(result, dict) and "image_base64" in result:
-#                         tool_outputs.append({
-#                             "role": "tool",
-#                             "tool_call_id": call.id,
-#                             "name": name,
-#                             "content": safe_json_dumps(result),  # preserve raw base64
-#                         })
-#                     else:
-#                         tool_outputs.append({
-#                             "role": "tool",
-#                             "tool_call_id": call.id,
-#                             "name": name,
-#                             "content": safe_json_dumps(result, indent=2)
-#                                 if isinstance(result, (dict, list))
-#                                 else str(result),
-#                         })
-#                 except Exception as e:
-#                     print(f"⚠️ Tool {call.function.name} failed: {e}")
-
-#         # 4️⃣ Second reasoning pass
-#         if tool_outputs:
-#             print("🧠 Sending tool outputs to model...")
-#             followup = client.chat.completions.create(
-#                 model="gpt-4o-mini",
-#                 messages=messages + [msg] + tool_outputs,
-#                 temperature=0.4,
-#             )
-#             reply = followup.choices[0].message.content
-#             print("───────────────────────────────────────────────")
-#             print("🧠 RAW MODEL RESPONSE (SECOND PASS):")
-#             print(json.dumps(followup.to_dict(), indent=2)[:4000])
-#             print("───────────────────────────────────────────────")
-
-#             try:
-#                 parsed = json.loads(reply)
-#                 if isinstance(parsed, dict) and "image_base64" in parsed:
-#                     return parsed
-#             except Exception:
-#                 pass
-
-#             return {"response": reply.strip() if reply else "(no reply)"}
-
-#         return {"response": msg.content.strip() if msg.content else "(no reply)"}
-
-#     except Exception as e:
-#         tb = traceback.format_exc()
-#         print("🔥 INTERNAL SERVER ERROR 🔥")
-#         print(tb)
-#         raise HTTPException(status_code=500, detail=f"{e}\n{tb}")
-
+# ---------------------------------------------------------
+# Core chat
+# ---------------------------------------------------------
 @app.post("/chat")
-def chat(req: ChatRequest):
-    message = req.message.strip()
-    if not message:
-        raise HTTPException(status_code=400, detail="Message cannot be empty")
+def chat(req: ChatRequest, request: Request):
+    request_id = str(uuid.uuid4())
+    t_all = time.monotonic()
+
+    jlog("http_request_start", request_id, method="POST", path="/chat")
+    user_msg = (req.message or "").strip()
+    if not user_msg:
+        raise HTTPException(status_code=400, detail="Empty message")
+    jlog("chat_start", request_id, message=user_msg)
 
     try:
-        function_specs = build_function_specs()
-        messages = [{
-            "role": "system",
-            "content": (
-                "You are the Flux-Assistant integrated in the BIDS-Flux Dash app. "
-                "You have access to local Python tools for inspecting BIDS datasets. "
-                "When the user asks about data, use these tools if appropriate."
-            ),
-        }]
+        # Determine eligible tools
+        elig, wants_visual = _eligible_tools(user_msg)
+        jlog("eligible_tools", request_id, wants_visual=wants_visual, tools=list(elig.keys()))
+
+        tool_specs = _to_openai_tool_specs(elig)
+
+        # Build messages
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are the Flux-Assistant inside the BIDS-Flux Dash app. "
+                    "If ANY eligible tool exists, you MUST call it. "
+                    "NEVER answer directly."
+                ),
+            }
+        ]
         if req.history:
             messages.extend(req.history)
-        messages.append({"role": "user", "content": message})
+        messages.append({"role": "user", "content": user_msg})
 
-        completion = client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=messages,
-            tools=function_specs,
-            tool_choice="auto",
-            temperature=0.4,
+        call_kwargs: Dict[str, Any] = {
+            "model": API_MODEL,
+            "messages": messages,
+            "temperature": 0.2,
+        }
+
+        if tool_specs:
+            call_kwargs["tools"] = tool_specs
+            # Deterministic tool selection
+            if len(tool_specs) == 1:
+                only_name = list(elig.keys())[0]
+                call_kwargs["tool_choice"] = {"type": "function", "function": {"name": only_name}}
+            else:
+                call_kwargs["tool_choice"] = "required"
+
+        jlog(
+            "openai_request_built",
+            request_id,
+            n_tools=len(tool_specs),
+            tool_choice=call_kwargs.get("tool_choice"),
         )
 
-        choice = completion.choices[0]
-        msg = choice.message
-        print("───────────────────────────────────────────────")
-        print("🧠 RAW MODEL RESPONSE (SINGLE PASS):")
-        print(json.dumps(choice.to_dict(), indent=2)[:4000])
-        print("───────────────────────────────────────────────")
+        # FIRST PASS
+        t0 = time.monotonic()
+        first = client.chat.completions.create(**call_kwargs)
+        jlog("openai_first_pass_done", request_id, duration=time.monotonic() - t0)
 
-        # ───────────────────────────────────────────────
-        # Replace this part ↓
-        # ───────────────────────────────────────────────
-        if msg.tool_calls:
-            call = msg.tool_calls[0]
-            name = call.function.name
-            args = json.loads(call.function.arguments or "{}")
-            fn = TOOLS.get(name)
-            if not fn:
-                return {"response": f"Tool '{name}' not found."}
+        first_msg = first.choices[0].message
 
-            print(f"⚙️ Model invoked tool: {name}")
+        # Tool execution
+        tool_outputs: List[Dict[str, Any]] = []
+        if getattr(first_msg, "tool_calls", None):
+            for tc in first_msg.tool_calls:
+                fn_name = tc.function.name
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except Exception:
+                    args = {}
 
-            try:
-                if name == "visualize_participants":
-                    from tools.visualize_participants import ParticipantData
-                    tsv = BIDS_ROOT / "participants.tsv"
-                    if tsv.exists():
-                        df = pd.read_csv(tsv, sep="\t")
-                        ages = df["age"].astype(float).tolist() if "age" in df.columns else list(range(10, 10 + len(df)))
-                        ids = df["participant_id"].astype(str).tolist() if "participant_id" in df.columns else [f"sub-{i+1:03}" for i in range(len(ages))]
-                    else:
-                        ages, ids = [10, 12, 14, 16], ["sub1", "sub2", "sub3", "sub4"]
-                    payload = ParticipantData(ages=ages, ids=ids)
-                    result = fn(payload)
+                args = json_safe(args)
+                fn = elig.get(fn_name, {}).get("func")
+
+                jlog("tool_call", request_id, tool=fn_name, args=args)
+
+                t_tool = time.monotonic()
+                if fn is None:
+                    result = {"error": f"Unknown tool: {fn_name}"}
                 else:
-                    result = fn(BIDS_ROOT, **args.get("args", {}))
-            except TypeError:
-                result = fn(BIDS_ROOT)
+                    try:
+                        result = fn(BIDS_ROOT, **args)
+                    except TypeError:
+                        # Fallback for tools that only accept (bids_root)
+                        result = fn(BIDS_ROOT)
+                    except Exception as ex:
+                        result = {"error": f"Tool {fn_name} crashed: {ex}"}
 
-            print("🧩 Raw result from tool:", str(result)[:400])
+                tool_outputs.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": fn_name,
+                        "content": json.dumps(json_safe(result)),
+                    }
+                )
+                jlog("tool_done", request_id, tool=fn_name, duration=time.monotonic() - t_tool)
 
-            if isinstance(result, dict) and "image_base64" in result:
-                return result
-            return {"response": safe_json_dumps(result, indent=2)}
+        # Short-circuit for images (first tool output)
+        if tool_outputs:
+            try:
+                payload = json.loads(tool_outputs[0]["content"])
+                if isinstance(payload, dict) and "image_base64" in payload:
+                    jlog("short_circuit_image", request_id)
+                    return payload
+            except Exception:
+                pass
 
-        # ───────────────────────────────────────────────
-        # Keep this part ↓
-        # ───────────────────────────────────────────────
-        return {"response": msg.content.strip() if msg.content else "(no reply)"}
+            # SECOND PASS (summarize tool outputs)
+            t1 = time.monotonic()
+            second = client.chat.completions.create(
+                model=API_MODEL,
+                messages=messages + [first_msg] + tool_outputs,
+                temperature=0.2,
+            )
+            jlog("openai_second_pass_done", request_id, duration=time.monotonic() - t1)
 
+            reply = (second.choices[0].message.content or "").strip()
+            # If the model returned a JSON with image_base64, pass it through
+            try:
+                parsed = json.loads(reply)
+                if isinstance(parsed, dict) and "image_base64" in parsed:
+                    jlog("return_image_model", request_id)
+                    return parsed
+            except Exception:
+                pass
+
+            jlog("return_summary", request_id)
+            return {"response": reply}
+
+        # No tool calls produced -> return model’s direct message (rare)
+        jlog("return_direct", request_id)
+        return {"response": (first_msg.content or "").strip()}
+
+    except BadRequestError as e:
+        jerr("openai_bad_request", request_id, error=str(e), traceback=traceback.format_exc())
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        tb = traceback.format_exc()
-        print("🔥 INTERNAL SERVER ERROR 🔥")
-        print(tb)
-        raise HTTPException(status_code=500, detail=f"{e}\n{tb}")
+        jerr("internal_server_error", request_id, error=str(e), traceback=traceback.format_exc())
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        jlog("http_request_end", request_id, status=200, total=time.monotonic() - t_all)
 
 
-# ───────────────────────────────────────────────
+# ---------------------------------------------------------
 # Entrypoint
-# ───────────────────────────────────────────────
+# ---------------------------------------------------------
 if __name__ == "__main__":
     import uvicorn
-    print(f"🚀 Starting Flux-Assistant on 0.0.0.0:8081 with BIDS root {BIDS_ROOT}")
+
+    jlog("server_start", "-", host="0.0.0.0", port=8081, bids_root=str(BIDS_ROOT))
     uvicorn.run(app, host="0.0.0.0", port=8081)
