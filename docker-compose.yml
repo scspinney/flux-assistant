@@ -9,16 +9,16 @@ services:
       - "8050:8050"
     environment:
       - FLUX_DATASET_ROOT=/data/superdemo_real
-      # 👇 Use localhost so Dash → LLM works when accessed from browser on host
       - LLM_API_URL=http://llm:8081/chat
     volumes:
-      - ../flux-notebooks:/app
+      #- ../flux-notebooks:/app
       - ../flux-notebooks/superdemo_real:/data/superdemo_real:ro
     depends_on:
       - llm
     command: ["python", "app.py", "--threaded"]
     networks:
       - fluxnet
+
 
   llm:
     build:

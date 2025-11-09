@@ -235,3 +235,57 @@ register_tool(
     },
     guard=lambda env: Path(env["BIDS_ROOT"]).exists(),
 )
+
+# -----------------------------------------------------
+# list_participants_schema
+# -----------------------------------------------------
+def list_participants_schema(bids_root: Path) -> Dict[str, Any]:
+    """
+    Return schema-like info (column name + inferred dtype) for participants.tsv.
+    """
+    tsv = Path(bids_root) / "participants.tsv"
+    if not tsv.exists():
+        return {"error": "participants.tsv not found"}
+
+    try:
+        df = pd.read_csv(tsv, sep="\t")
+    except Exception as e:
+        return {"error": f"Failed to read participants.tsv: {e}"}
+
+    schema = {}
+    for col in df.columns:
+        series = df[col]
+        dtype = str(series.dtype)
+
+        # Try to infer more meaningful dtype
+        if pd.api.types.is_numeric_dtype(series):
+            inferred = "number"
+        elif pd.api.types.is_bool_dtype(series):
+            inferred = "boolean"
+        elif pd.api.types.is_categorical_dtype(series):
+            inferred = "category"
+        else:
+            inferred = "string"
+
+        schema[col] = {
+            "dtype": inferred,
+            "pandas_dtype": dtype,
+            "n_unique": int(series.nunique(dropna=True)),
+            "has_missing": bool(series.isna().any()),
+        }
+
+    return {"schema": schema, "n_columns": len(schema)}
+
+
+register_tool(
+    name="list_participants_schema",
+    func=list_participants_schema,
+    description="Return all columns and inferred datatypes from participants.tsv.",
+    parameters={
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    },
+    guard=lambda env: (Path(env["BIDS_ROOT"]) / "participants.tsv").exists(),
+)
