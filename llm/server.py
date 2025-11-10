@@ -21,6 +21,10 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Tuple, Optional
 
+from fastapi.responses import StreamingResponse
+import asyncio
+
+
 import numpy as np  # noqa: F401
 import pandas as pd  # noqa: F401
 from fastapi import FastAPI, HTTPException, Request
@@ -30,6 +34,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from openai import AsyncOpenAI, BadRequestError
 
 from pydantic import BaseModel
+from executor import ALL_OPS, ALL_OPS_META
+from trace_utils.viewer import register_trace_routes
 
 # ============================================================
 # CONFIG
@@ -145,8 +151,18 @@ General rules:
 5) Never hallucinate fields not present in schema or tool output.
 6) If the tool returned an error, briefly explain what failed and give 1 fix.
 7) Keep total output under ~120 words unless asked for more.
+
+Follow-up suggestion rule:
+After completing your main answer, add exactly ONE short follow-up suggestion
+(unless the user explicitly requested none). Keep it under 12 words.
 """
 
+def _sse_event(event: str, data: Any) -> str:
+    try:
+        payload = json.dumps(json_safe(data), ensure_ascii=False)
+    except Exception:
+        payload = str(data)
+    return f"event: {event}\n" + f"data: {payload}\n\n"
 
 
 
@@ -202,81 +218,43 @@ app.add_middleware(
 )
 
 # ============================================================
-# TRACE: per-request structured event collector
+# TRACE: structured per-request event collector
 # ============================================================
 
+from trace_utils.viewer import register_trace_routes   # ✅ OK here
+from fastapi.responses import JSONResponse
+
+
+# ✅ In-memory trace store (request_id -> list of events)
 _TRACE: Dict[str, List[Dict[str, Any]]] = {}
 
 def trace_push(request_id: str, event: str, **fields):
-    item = {"ts": time.time(), "event": event, **fields}
-    _TRACE.setdefault(request_id, []).append(item)
+    """Append a structured event to the trace log for this request."""
+    safe_fields = {k: json_safe(v) for k, v in fields.items()}
+    _TRACE.setdefault(request_id, []).append({
+        "ts": time.time(),
+        "event": event,
+        **safe_fields
+    })
+
 
 def trace_get(request_id: str) -> List[Dict[str, Any]]:
-    return _TRACE.get(request_id, [])
+    """Retrieve a sanitized list of events for a request."""
+    return json_safe(_TRACE.get(request_id, []))
+
 
 def trace_clear(request_id: str):
+    """Remove a trace session completely."""
     _TRACE.pop(request_id, None)
 
-@app.get("/trace/{request_id}")
-def trace_endpoint(request_id: str):
-    return {
-        "request_id": request_id,
-        "trace": trace_get(request_id),
-    }
+# Register /trace, /trace/{id}, /trace/view/{id}
+register_trace_routes(app, _TRACE)
 
-@app.get("/trace")
-def trace_list():
-    """
-    List all request IDs currently in memory.
-    """
-    return {
-        "count": len(_TRACE),
-        "request_ids": list(_TRACE.keys())
-    }
-
-
-@app.get("/trace/view/{request_id}")
-def trace_viewer(request_id: str):
-    trace = _TRACE.get(request_id)
-    if not trace:
-        return HTMLResponse(f"<h2>No trace for {request_id}</h2>", status_code=404)
-
-    rows = []
-    for ev in trace:
-        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ev["ts"]))
-        ev_json = json.dumps(ev, indent=2, ensure_ascii=False)
-
-        rows.append(f"""
-        <div style="margin-bottom:18px; border-left:3px solid #4a90e2; padding-left:12px;">
-            <div style="font-weight:700; font-size:15px;">
-                [{ts}] {ev.get("event")}
-            </div>
-            <pre style="
-                background:#fafafa;
-                padding:10px;
-                border-radius:6px;
-                font-size:13px;
-                white-space:pre-wrap;
-            ">{ev_json}</pre>
-        </div>
-        """)
-
-    return HTMLResponse(f"""
-    <html>
-    <head>
-        <title>Trace {request_id}</title>
-    </head>
-    <body style="font-family:Arial; max-width:900px; margin:30px auto;">
-        <h2 style="margin-bottom:20px;">Trace for {request_id}</h2>
-        <p><a href="/trace">Back to list</a></p>
-        {''.join(rows)}
-    </body>
-    </html>
-    """)
 
 # ============================================================
 # TOOL LOADING
 # ============================================================
+import executor 
 import tools  # noqa: E402
 
 def _import_all_tools() -> Dict[str, str]:
@@ -296,16 +274,6 @@ import_results = _import_all_tools()
 TOOL_REGISTRY = tools.TOOL_REGISTRY
 jlog("tools_loaded", "-", count=len(TOOL_REGISTRY), import_results=import_results)
 
-# Optional visualize router
-for module in ("tools.visualize", "tools.visualize_participants"):
-    try:
-        mod = importlib.import_module(module)
-        if hasattr(mod, "router"):
-            app.include_router(mod.router)
-            jlog("visualize_router_registered", "-", module=module)
-            break
-    except Exception as e:
-        jerr("visualize_router_fail", "-", error=f"{module}: {e}")
 
 # ============================================================
 # PARTICIPANTS COLUMNS + TYPES
@@ -487,53 +455,109 @@ User query:
 
 
 def _is_visual_tool(name: str) -> bool:
-    return name == "visualize" or name.startswith("visualize_")
+    """
+    True if name corresponds to any atomic plotting tool.
+    """
+    return name in {
+        "plot_hist",
+        "plot_count",
+        "plot_scatter",
+        "plot_line",
+        "plot_heatmap",
+    }
+
 
 
 async def _eligible_tools(text: str, model_override: Optional[str] = None):
     """
-    LLM-based intent classifier + regex visualization detection.
-    Returns: (subset_of_tools, wants_visual, meta)
+    Determine which tools are eligible for this turn.
+    Logic:
+      1) Block tools for conceptual/capability questions
+      2) Detect visualization intent (regex + classifier)
+      3) Filter by each tool's guard() function
+      4) Visualization → allow atomic plotting tools (+ executor_run)
+      5) Non-visual → allow all non-plot tools (+ executor_run)
     """
+
+    # ------------------------------------------------------
+    # 1. Intent classification
+    # ------------------------------------------------------
     intent_obj = await _intent_classifier(text)
     intent = intent_obj.get("intent", "conceptual")
 
-    # --------------------------------------
-    # Intent blocking (most important change)
-    # --------------------------------------
+    # ------------------------------------------------------
+    # 2. Block tools entirely for conceptual questions
+    # ------------------------------------------------------
     if intent in {"conceptual", "capability_question"}:
-        return {}, False, {"method": "intent_llm", "intent": intent}
+        return {}, False, {
+            "method": "intent_llm",
+            "intent": intent,
+            "visual": False
+        }
 
-    # --------------------------------------
-    # Visualization detection: still regex
-    # --------------------------------------
+    # ------------------------------------------------------
+    # 3. Visualization detection (regex sanity)
+    # ------------------------------------------------------
     sanity = _regex_sanity(text or "")
-    wants_visual = (sanity is not None and sanity[1])
+    wants_visual = bool(sanity and sanity[1])
 
-    # --------------------------------------
-    # Allow tools only for data_query / operation
-    # --------------------------------------
-    subset = {}
+    # ------------------------------------------------------
+    # 4. Apply guard filters
+    # ------------------------------------------------------
+    allowed = {}
     for name, meta in TOOL_REGISTRY.items():
-        guard_ok = True
         guard = meta.get("guard")
-        if callable(guard):
+        if guard:
             try:
-                guard_ok = bool(guard({"BIDS_ROOT": str(BIDS_ROOT)}))
+                if not guard({"BIDS_ROOT": str(BIDS_ROOT)}):
+                    continue
             except Exception:
-                guard_ok = False
-        if not guard_ok:
-            continue
+                continue
+        allowed[name] = meta
 
-        if wants_visual:
+    # ------------------------------------------------------
+    # 5. Visualization intent → expose atomic plot_* functions
+    # ------------------------------------------------------
+    if wants_visual:
+        visual_subset = {}
+
+        for name, meta in allowed.items():
+            # keep all atomic plot tools
             if _is_visual_tool(name):
-                subset[name] = meta
-        else:
-            if not _is_visual_tool(name):
-                subset[name] = meta
+                visual_subset[name] = meta
 
-    return subset, wants_visual, {"method": "intent_llm", "intent": intent, "visual": wants_visual}
+        # executor_run is ALWAYS allowed as fallback
+        if "executor_run" in allowed:
+            visual_subset["executor_run"] = allowed["executor_run"]
 
+        return visual_subset, True, {
+            "method": "intent_llm + regex",
+            "intent": intent,
+            "visual": True,
+            "tools": list(visual_subset.keys())
+        }
+
+    # ------------------------------------------------------
+    # 6. Non-visual ops
+    # ------------------------------------------------------
+    op_subset = {}
+
+    for name, meta in allowed.items():
+        # skip atomic plotting functions
+        if _is_visual_tool(name):
+            continue
+        op_subset[name] = meta
+
+    # executor_run always stays
+    if "executor_run" in allowed:
+        op_subset["executor_run"] = allowed["executor_run"]
+
+    return op_subset, False, {
+        "method": "intent_llm",
+        "intent": intent,
+        "visual": False,
+        "tools": list(op_subset.keys())
+    }
 
 #=========================================================
 # NORMALIZE TOOL SCHEMAS → OpenAI
@@ -542,14 +566,21 @@ def _normalize_parameters(schema: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(schema, dict):
         return schema
     typ = schema.get("type")
+
+    # Only normalize objects that ALREADY define properties; leave free-form objects alone.
     if typ == "object":
-        schema.setdefault("properties", {})
-        schema.setdefault("required", [])
-        schema.setdefault("additionalProperties", False)
-        for k, v in list(schema["properties"].items()):
-            schema["properties"][k] = _normalize_parameters(v)
+        if "properties" in schema:
+            schema.setdefault("properties", {})
+            schema.setdefault("required", [])
+            # Only set additionalProperties if caller specified it; don't force False globally
+            if "additionalProperties" not in schema:
+                schema["additionalProperties"] = False
+            for k, v in list(schema["properties"].items()):
+                schema["properties"][k] = _normalize_parameters(v)
+
     if typ == "array" and "items" in schema:
         schema["items"] = _normalize_parameters(schema["items"])
+
     for key in ("anyOf", "oneOf", "allOf"):
         if key in schema:
             schema[key] = [_normalize_parameters(s) for s in schema[key]]
@@ -568,7 +599,7 @@ def _to_openai_tool_specs(subset: Dict[str, Dict[str, Any]]) -> List[Dict[str, A
                 "name": name,
                 "description": meta.get("description", name),
                 "parameters": params,
-                "strict": True,
+                #"strict": True,
             },
         }
         jlog("debug_tool_final_entry", "-", tool=name, entry=entry)
@@ -741,6 +772,136 @@ async def _user_explain_error(
             f"start simple (e.g., categorical x with empty y)."
         )
 
+# ============================================================
+# PROMPT BUILDER
+# ============================================================
+def build_prompt(
+    *,
+    user_msg: str,
+    intent_label: str,
+    wants_visual: bool,
+    elig_tools: Dict[str, Any],
+    cols_hint: str,
+    latent_header: str,
+    history: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, str]]:
+    """
+    Construct the full first-pass prompt for the model.
+
+    Fixes:
+    - Removes latent-analysis headers from history.
+    - Removes all system messages from history replay.
+    - Removes corrupted image-history entries with missing fields.
+    - Ensures follow-up suggestion rules fire ONLY on natural-language turns.
+    - Ensures visualization enforcement messages are injected correctly.
+    """
+
+    messages: List[Dict[str, str]] = []
+
+    # ------------------------------------------------------
+    # (A) Visualization enforcement (only when producing a plot)
+    # ------------------------------------------------------
+    if wants_visual and elig_tools:
+        messages.append({
+            "role": "system",
+            "content": (
+                "The user is requesting a visualization.\n"
+                "You MUST call a visualization-capable tool (e.g., executor_run).\n\n"
+                "When producing executor_run tool calls for any visualization:\n"
+                "- ALWAYS include a top-level `returns` object.\n"
+                "- ALWAYS set: \"format\": \"images\"\n"
+                "- ALWAYS include all variables assigned by plotting ops in `vars`.\n"
+                "- NEVER omit `returns`.\n"
+            ),
+        })
+
+    # ------------------------------------------------------
+    # (B) Core system prompt
+    # ------------------------------------------------------
+    messages.append({"role": "system", "content": LLM_SYSTEM_PROMPT})
+
+    # ------------------------------------------------------
+    # (C) Follow-up-suggestion rules (only apply when NOT visual)
+    # ------------------------------------------------------
+    messages.append({
+        "role": "system",
+        "content": (
+            "Follow-up suggestion rules:\n"
+            "- ONLY produce a follow-up suggestion when intent.visualize == false.\n"
+            "- NEVER add follow-up suggestions inside or after tool calls.\n"
+            "- NEVER add suggestions during visualization turns.\n"
+            "- A follow-up suggestion must be short (<12 words).\n"
+        ),
+    })
+
+    # ------------------------------------------------------
+    # (D) Atomic ops injection
+    # ------------------------------------------------------
+    messages.append({
+        "role": "system",
+        "content": (
+            "Atomic operations available for JSON execution plans:\n\n"
+            + json.dumps(ALL_OPS_META, indent=2)
+            + "\n\nRules:\n"
+              "1. Never invent operation names.\n"
+              "2. Never invent argument names.\n"
+              "3. Load tables before using them.\n"
+              "4. Visualization ops MUST have a valid `returns` spec.\n"
+        ),
+    })
+
+    # ------------------------------------------------------
+    # (E) Participants schema / column-type hints
+    # ------------------------------------------------------
+    messages.append({"role": "system", "content": cols_hint})
+
+    # ------------------------------------------------------
+    # (F) Latent-analysis header (assistant-role)
+    #
+    # AND removed on replay later.
+    # ------------------------------------------------------
+    messages.append({"role": "assistant", "content": latent_header})
+
+    # ------------------------------------------------------
+    # (G) Clean history before replaying
+    # ------------------------------------------------------
+    if history:
+        cleaned_hist = []
+        for h in history:
+
+            # Skip injected latent JSON blocks
+            if (
+                h.get("role") == "assistant"
+                and isinstance(h.get("content"), str)
+                and h.get("content", "").lstrip().startswith("{\"latent_analysis\"")
+            ):
+                continue
+
+            # Skip system entries entirely
+            if h.get("role") == "system":
+                continue
+
+            # Skip corrupted image entries
+            if h.get("type") == "image" and "image_base64" not in h:
+                continue
+
+            cleaned_hist.append(h)
+
+        # Replay safe history
+        for h in cleaned_hist:
+            # History entries are user or assistant messages only
+            if "role" in h and "content" in h:
+                messages.append({
+                    "role": h["role"],
+                    "content": h["content"]
+                })
+
+    # ------------------------------------------------------
+    # (H) User message
+    # ------------------------------------------------------
+    messages.append({"role": "user", "content": user_msg})
+
+    return messages
 
 # ============================================================
 # RESPONSE BUILDERS
@@ -787,7 +948,7 @@ def _wrap_tool_result_for_ui(result: Any) -> Dict[str, Any]:
 # ============================================================
 # Stage-2 LLM refinement
 # ============================================================
-async def _call_llm_stage2(
+async def _call_llm_stage2_stream(
     request_id: str,
     tool_name: str,
     tool_args: dict,
@@ -796,22 +957,14 @@ async def _call_llm_stage2(
     system_prompt: str,
     user_msg: str,
 ):
-    """
-    Stage-2 cleanup:
-    Convert raw tool output into a friendly explanation.
-    """
-
-    trace_push(request_id, "stage2_begin",
-               tool=tool_name,
-               preview=str(tool_output)[:200])
-
-    global client
-
-    # Normalize tool output
-    tool_output_str = (
-        tool_output if isinstance(tool_output, str)
-        else json.dumps(tool_output, ensure_ascii=False)
-    )
+    # Prepare messages (same as non-stream)
+    try:
+        if isinstance(tool_output, str):
+            tool_output_str = tool_output
+        else:
+            tool_output_str = json.dumps(tool_output, ensure_ascii=False)
+    except Exception:
+        tool_output_str = str(tool_output)
 
     messages = [
         {"role": "system", "content": system_prompt},
@@ -824,42 +977,154 @@ async def _call_llm_stage2(
                 "Here is the result."
             ),
         },
+        {"role": "user", "content": "Tool output:\n" + tool_output_str},
+    ]
+
+    # Stream explanation tokens
+    if model.lower() in {"gpt-5", "gpt-4o", "gpt-4.1"}:
+        kwargs = {"model": model, "messages": messages, "stream": True}
+    else:
+        kwargs = {"model": model, "messages": messages, "temperature": 0.7, "stream": True}
+
+    stream = await client.chat.completions.create(**kwargs)
+    full_text = []
+    async for chunk in stream:
+        delta = (chunk.choices[0].delta.content or "")
+        if not delta:
+            continue
+        full_text.append(delta)
+        # Strip latent blocks / images client-side; we just stream raw deltas
+        yield _sse_event("delta_explanation", {"delta": delta})
+
+    text = "".join(full_text).strip()
+    text, _ = _strip_latent(text)
+    text = _strip_markdown_images(text)
+
+    # Final summary payload
+    yield _sse_event("explanation_complete", {"text": text})
+
+
+
+async def _call_llm_stage2(
+    request_id: str,
+    tool_name: str,
+    tool_args: dict,
+    tool_output: Any,
+    model: str,
+    system_prompt: str,
+    user_msg: str,
+):
+    """
+    Stage-2 explainer:
+    - Takes raw tool output
+    - Produces a SHORT natural-language explanation only
+    - NEVER inserts images
+    - ALWAYS strips latent JSON blocks
+    - ALWAYS strips markdown image tags
+    - Logs everything cleanly
+    """
+
+    trace_push(request_id, "stage2_begin", tool=tool_name)
+
+    # ------------------------------------------------------
+    # Serialize tool output safely
+    # ------------------------------------------------------
+    try:
+        if isinstance(tool_output, str):
+            tool_output_str = tool_output
+        else:
+            tool_output_str = json.dumps(tool_output, ensure_ascii=False)
+    except Exception:
+        tool_output_str = str(tool_output)
+
+    # ------------------------------------------------------
+    # Build Stage-2 prompt correctly
+    # ------------------------------------------------------
+    # The correct ordering:
+    #  system → user request → assistant (tool executed) → user (here is output)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_msg},
         {
-            "role": "user",
-            "content": "Tool output:\n" + tool_output_str
-        }
+            "role": "assistant",
+            "content": (
+                f"I executed the tool '{tool_name}' with arguments:\n"
+                f"{json.dumps(tool_args, ensure_ascii=False)}\n"
+                "Here is the result."
+            ),
+        },
+        {"role": "user", "content": "Tool output:\n" + tool_output_str},
     ]
 
     trace_push(request_id, "stage2_messages", messages=messages)
 
+    # ------------------------------------------------------
+    # Collect images if tool_output contains them (frontend decides how to display)
+    # ------------------------------------------------------
+    image_bundle = {}
     try:
-        resp = await client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=0.7,
-        )
+        if isinstance(tool_output, dict):
+            inner = tool_output.get("result", tool_output)
+            if isinstance(inner, dict):
+                for k, v in inner.items():
+                    if isinstance(v, dict) and "image_base64" in v:
+                        image_bundle[k] = v
+    except Exception:
+        pass
 
+    # ------------------------------------------------------
+    # Choose model without invalid temp settings
+    # ------------------------------------------------------
+    if model.lower() in {"gpt-5", "gpt-4o", "gpt-4.1"}:
+        kwargs = {"model": model, "messages": messages}
+    else:
+        kwargs = {"model": model, "messages": messages, "temperature": 0.7}
+
+    # ------------------------------------------------------
+    # Call stage-2 LLM
+    # ------------------------------------------------------
+    try:
+        resp = await client.chat.completions.create(**kwargs)
         text = (resp.choices[0].message.content or "").strip()
-        trace_push(request_id, "stage2_finish", explanation_preview=text[:200])
 
-        return {
+        # ✅ strip latent JSON
+        text, _ = _strip_latent(text)
+
+        # ✅ strip markdown images (no ![](...) allowed)
+        text = _strip_markdown_images(text)
+
+        trace_push(request_id, "stage2_finish", preview=text[:200])
+
+        payload = {
             "role": "assistant",
-            "type": "final",
+            "type": "final",   # Stage-2 ALWAYS returns final
             "content": text,
             "explanation_md": text,
             "trace_id": request_id,
         }
 
+        # ✅ pass images through (frontend decides how to show)
+        if image_bundle:
+            payload["images"] = image_bundle
+
+        return payload
+
     except Exception as e:
-        trace_push(request_id, "stage2_error", error=str(e))
+        # --------------------------------------------------
+        # Failure fallback (but tool itself executed OK)
+        # --------------------------------------------------
         jerr("stage2_cleanup_fail", request_id, error=str(e))
+        trace_push(request_id, "stage2_error", error=str(e))
+
+        fallback = (
+            "Tool ran successfully, but explanation failed. "
+            "Raw tool output returned below."
+        )
 
         return {
             "role": "assistant",
             "type": "final",
-            "content": (
-                "Tool executed successfully, but the explanation model failed."
-            ),
+            "content": fallback,
             "raw_tool_output": tool_output,
             "trace_id": request_id,
         }
@@ -929,32 +1194,23 @@ async def chat(req: ChatRequest, request: Request):
             "intent": intent_label,
             "visualize": wants_visual,
             "tools_available": list(elig.keys()),
-            "notes": "classifier + regex gate",
+            "atomic_ops": ALL_OPS,
+            "notes": "classifier + regex gate + atomic ops injected",
         }
     }, ensure_ascii=False)
 
     # ------------------------------------------------------
     # 6) Build first-pass prompt
     # ------------------------------------------------------
-    messages = []
-
-    if wants_visual and elig:
-        messages.append({
-            "role": "system",
-            "content": (
-                "User is requesting a visualization. "
-                "If ANY visualization tool is available, you MUST call it. "                
-            ),
-        })
-
-    messages.append({"role": "system", "content": LLM_SYSTEM_PROMPT})
-    messages.append({"role": "system", "content": cols_hint})
-    messages.append({"role": "assistant", "content": latent_header})
-
-    if req.history:
-        messages.extend(req.history)
-
-    messages.append({"role": "user", "content": user_msg})
+    messages = build_prompt(
+        user_msg=user_msg,
+        intent_label=intent_label,
+        wants_visual=wants_visual,
+        elig_tools=elig,
+        cols_hint=cols_hint,
+        latent_header=latent_header,
+        history=req.history,
+    )
 
     # ------------------------------------------------------
     # 7) OpenAI request
@@ -992,121 +1248,336 @@ async def chat(req: ChatRequest, request: Request):
                response=first.model_dump() if hasattr(first, "model_dump")
                else str(first)[:5000])
 
-    # ------------------------------------------------------
+    # ======================================================
     # 9) TOOL CALL PATH
-    # ------------------------------------------------------
+    # ======================================================
     if getattr(first_msg, "tool_calls", None):
-        last_result = None
-        last_tool_name = None
-        last_args = None
 
-        for tc in first_msg.tool_calls:
-            fn_name = tc.function.name
-            last_tool_name = fn_name
+        # ✅ FIX: isolate the final tool call, do NOT overwrite in loop
+        # -------------------------------------------------------------
+        tool_calls = first_msg.tool_calls
+        tc = tool_calls[-1]  # last call is the actual instruction
+        fn_name = tc.function.name
 
+        try:
+            last_args = json.loads(tc.function.arguments or "{}")
+        except Exception:
+            last_args = {}
+
+        last_args = _maybe_sanitize_tool_args(fn_name, json_safe(last_args))
+
+        jlog("tool_call", request_id, tool=fn_name, args=last_args)
+        trace_push(request_id, "tool_call", tool=fn_name, args=last_args)
+
+        func = elig.get(fn_name, {}).get("func")
+
+        if not func:
+            last_result = {"error": f"Unknown tool {fn_name}"}
+        else:
             try:
-                last_args = json.loads(tc.function.arguments or "{}")
-            except Exception:
-                last_args = {}
+                last_result = func(BIDS_ROOT, **last_args)
+                trace_push(request_id, "tool_result_raw",
+                           tool=fn_name, result=last_result)
+            except TypeError:
+                last_result = func(BIDS_ROOT)
+            except Exception as ex:
+                last_result = {"error": f"{fn_name} crashed: {ex}"}
 
-            last_args = _maybe_sanitize_tool_args(fn_name, json_safe(last_args))
+        # ------------------------------------------------------
+        # IMAGE UNWRAP CASE
+        # ------------------------------------------------------
+        if (
+            isinstance(last_result, dict)
+            and len(last_result) == 1
+        ):
+            only_key = list(last_result.keys())[0]
+            val = last_result[only_key]
 
-            jlog("tool_call", request_id, tool=fn_name, args=last_args)
-            trace_push(request_id, "tool_call", tool=fn_name, args=last_args)
-
-            func = elig.get(fn_name, {}).get("func")
-
-            if not func:
-                last_result = {"error": f"Unknown tool {fn_name}"}
-            else:
-                try:
-                    last_result = func(BIDS_ROOT, **last_args)
-                    trace_push(request_id, "tool_result_raw",
-                               tool=fn_name, result=last_result)
-                except TypeError:
-                    last_result = func(BIDS_ROOT)
-                except Exception as ex:
-                    last_result = {"error": f"{fn_name} crashed: {ex}"}
-
-            # --------------------------------------------------
-            # IMAGE RESULT (Option C)
-            # --------------------------------------------------
-            if isinstance(last_result, dict) and "image_base64" in last_result:
-                meta = {k: v for k, v in last_result.items() if k != "image_base64"}
-                meta["_image_"] = True
+            if isinstance(val, dict) and "image_base64" in val:
 
                 explanation_md = None
-
                 try:
-                    stage2_model = EXPLAIN_MODEL
-                    if stage2_model not in ALLOWED_MODELS:
-                        # fallback to a guaranteed working model
-                        stage2_model = FAST_MODEL
-
+                    stage2_model = EXPLAIN_MODEL if EXPLAIN_MODEL in ALLOWED_MODELS else FAST_MODEL
                     s2 = await _call_llm_stage2(
                         request_id=request_id,
                         tool_name=fn_name,
                         tool_args=last_args,
-                        tool_output=meta,
+                        tool_output=val,
                         model=stage2_model,
                         system_prompt=STAGE2_SYSTEM_PROMPT,
                         user_msg=user_msg,
                     )
-
-
                     if s2.get("type") == "final":
                         explanation_md = _strip_markdown_images(s2.get("content", ""))
-
-
-                except Exception as e:
-                    jerr("stage2_image_explain_failed", request_id, error=str(e))
+                except:
                     explanation_md = None
 
                 result_payload = _build_image_with_text(
-                    last_result,
+                    val,
                     explanation_md,
-                    title=last_result.get("title", "Generated plot.")
+                    title=val.get("title", "Generated plot.")
                 )
 
-                jlog("debug_image_payload", request_id, payload=result_payload)
+                jlog("debug_image_payload_unwrapped", request_id, payload=result_payload)
                 return result_payload
 
+        # ------------------------------------------------------
+        # IMAGE RESULT (normal)
+        # ------------------------------------------------------
+        if isinstance(last_result, dict) and "image_base64" in last_result:
+            meta = {k: v for k, v in last_result.items() if k != "image_base64"}
+            meta["_image_"] = True
 
-        # ------------------------------------------------------
-        # TEXT RESULT → Stage-2 explanation
-        # ------------------------------------------------------
-        try:
-            s2 = await _call_llm_stage2(
-                request_id=request_id,
-                tool_name=last_tool_name or "",
-                tool_args=last_args or {},
-                tool_output=last_result,
-                model=selected_model,
-                system_prompt=STAGE2_SYSTEM_PROMPT,
-                user_msg=user_msg,
+            explanation_md = None
+            try:
+                stage2_model = EXPLAIN_MODEL if EXPLAIN_MODEL in ALLOWED_MODELS else FAST_MODEL
+                s2 = await _call_llm_stage2(
+                    request_id=request_id,
+                    tool_name=fn_name,
+                    tool_args=last_args,
+                    tool_output=meta,
+                    model=stage2_model,
+                    system_prompt=STAGE2_SYSTEM_PROMPT,
+                    user_msg=user_msg,
+                )
+                if s2.get("type") == "final":
+                    explanation_md = _strip_markdown_images(s2.get("content", ""))
+            except:
+                explanation_md = None
+
+            result_payload = _build_image_with_text(
+                last_result,
+                explanation_md,
+                title=last_result.get("title", "Generated plot.")
             )
 
-            jlog("return_stage2", request_id)
-            trace_push(request_id, "final_payload", payload=s2)
-            return s2
+            jlog("debug_image_payload", request_id, payload=result_payload)
+            return result_payload
 
-        except Exception as e:
-            jerr("stage2_cleanup_fail", request_id,
-                 error=str(e), traceback=traceback.format_exc())
+        # ------------------------------------------------------
+        # TEXT RESULT → Stage-2 explanation (corrected)
+        # ------------------------------------------------------
+        s2 = await _call_llm_stage2(
+            request_id=request_id,
+            tool_name=fn_name,
+            tool_args=last_args,
+            tool_output=last_result,
+            model=selected_model,
+            system_prompt=STAGE2_SYSTEM_PROMPT,
+            user_msg=user_msg,
+        )
 
-            return _wrap_tool_result_for_ui(last_result)
+        jlog("return_stage2", request_id)
+        trace_push(request_id, "final_payload", payload=s2)
+        return s2
 
-    # ------------------------------------------------------
-    # 10) NO TOOL CALL → direct answer
-    # ------------------------------------------------------
+    # ======================================================
+    # 10) NO TOOL CALL → direct LLM answer (fixed latent-strip)
+    # ======================================================
     jlog("return_direct", request_id)
     trace_push(request_id, "return_direct")
+
+    content = first_msg.content or ""
+    content, _ = _strip_latent(content)   # ✅ FIXED: strip latent blocks
 
     return {
         "role": "assistant",
         "type": "final",
-        "content": first_msg.content or ""
+        "content": content
     }
+
+
+@app.post("/chat_stream")
+async def chat_stream(req: ChatRequest, request: Request):
+    """
+    SSE stream:
+      - thinking         (immediately)
+      - images           (optional; when tool returns images)
+      - delta_explanation (streaming explanation tokens)
+      - explanation_complete
+      - done             (with final compact payload)
+    """
+    request_id = str(uuid.uuid4())
+    user_msg = (req.message or "").strip()
+    if not user_msg:
+        raise HTTPException(status_code=400, detail="Empty message")
+
+    async def _gen():
+        try:
+            # Immediately notify client to show typing dots
+            yield _sse_event("thinking", {"request_id": request_id})
+
+            # Reuse the same stack as /chat up to tool result
+            selected_model = _select_model(req.model)
+            sel_l = selected_model.lower()
+
+            schema = _load_participants_schema(BIDS_ROOT)
+            global _COLUMNS_HINT_CACHE
+            if _COLUMNS_HINT_CACHE is None:
+                _COLUMNS_HINT_CACHE = COLUMNS_HINT_TEMPLATE.format(
+                    schema_json=json.dumps(schema, ensure_ascii=False)
+                )
+            cols_hint = _COLUMNS_HINT_CACHE
+
+            intent_obj = await _intent_classifier(user_msg)
+            intent_label = intent_obj.get("intent", "conceptual")
+
+            elig, wants_visual, intent_meta = await _eligible_tools(user_msg, req.model)
+            tool_specs = _to_openai_tool_specs(elig)
+
+            latent_header = json.dumps({
+                "latent_analysis": {
+                    "intent": intent_label,
+                    "visualize": wants_visual,
+                    "tools_available": list(elig.keys()),
+                    "atomic_ops": ALL_OPS,
+                    "notes": "classifier + regex gate + atomic ops injected",
+                }
+            }, ensure_ascii=False)
+
+            messages = build_prompt(
+                user_msg=user_msg,
+                intent_label=intent_label,
+                wants_visual=wants_visual,
+                elig_tools=elig,
+                cols_hint=cols_hint,
+                latent_header=latent_header,
+                history=req.history,
+            )
+
+            kwargs = {"model": selected_model, "messages": messages}
+            if tool_specs:
+                kwargs["tools"] = tool_specs
+                kwargs["tool_choice"] = (
+                    {"type": "function", "function": {"name": list(elig.keys())[0]}}
+                    if len(tool_specs) == 1 else "required"
+                )
+            if sel_l not in {"gpt-5", "gpt-4o", "gpt-4.1"}:
+                kwargs["temperature"] = 0.0
+
+            first = await client.chat.completions.create(**kwargs)
+            first_msg = first.choices[0].message
+
+            # TOOL PATH
+            if getattr(first_msg, "tool_calls", None):
+                last_result = None
+                last_tool_name = None
+                last_args = None
+
+                for tc in first_msg.tool_calls:
+                    fn_name = tc.function.name
+                    last_tool_name = fn_name
+                    try:
+                        last_args = json.loads(tc.function.arguments or "{}")
+                    except Exception:
+                        last_args = {}
+                    last_args = _maybe_sanitize_tool_args(fn_name, json_safe(last_args))
+
+                    func = elig.get(fn_name, {}).get("func")
+                    if not func:
+                        last_result = {"error": f"Unknown tool {fn_name}"}
+                    else:
+                        try:
+                            last_result = func(BIDS_ROOT, **last_args)
+                        except TypeError:
+                            last_result = func(BIDS_ROOT)
+                        except Exception as ex:
+                            last_result = {"error": f"{fn_name} crashed: {ex}"}
+
+                    # If single-var image, unwrap + emit images early
+                    if isinstance(last_result, dict) and len(last_result) == 1:
+                        only_key = list(last_result.keys())[0]
+                        val = last_result[only_key]
+                        if isinstance(val, dict) and "image_base64" in val:
+                            # send images early
+                            await asyncio.sleep(0)
+                            yield _sse_event("images", {"images": {only_key: val}})
+
+                            # stream explanation
+                            stage2_model = EXPLAIN_MODEL if EXPLAIN_MODEL in ALLOWED_MODELS else FAST_MODEL
+                            async for ev in _call_llm_stage2_stream(
+                                request_id=request_id,
+                                tool_name=fn_name,
+                                tool_args=last_args,
+                                tool_output=val,
+                                model=stage2_model,
+                                system_prompt=STAGE2_SYSTEM_PROMPT,
+                                user_msg=user_msg,
+                            ):
+                                yield ev
+
+                            # final compact payload
+                            final_payload = {
+                                "role": "assistant",
+                                "type": "image",
+                                "images": {only_key: val},
+                                "trace_id": request_id,
+                            }
+                            yield _sse_event("done", final_payload)
+                            return
+
+                    # Standard image dict (not single-var)
+                    if isinstance(last_result, dict) and "image_base64" in last_result:
+                        await asyncio.sleep(0)
+                        yield _sse_event("images", {"images": {"plot": last_result}})
+
+                        stage2_model = EXPLAIN_MODEL if EXPLAIN_MODEL in ALLOWED_MODELS else FAST_MODEL
+                        async for ev in _call_llm_stage2_stream(
+                            request_id=request_id,
+                            tool_name=fn_name,
+                            tool_args=last_args,
+                            tool_output={k:v for k,v in last_result.items() if k!="image_base64"},
+                            model=stage2_model,
+                            system_prompt=STAGE2_SYSTEM_PROMPT,
+                            user_msg=user_msg,
+                        ):
+                            yield ev
+
+                        final_payload = {
+                            "role": "assistant",
+                            "type": "image",
+                            "images": {"plot": last_result},
+                            "trace_id": request_id,
+                        }
+                        yield _sse_event("done", final_payload)
+                        return
+
+                # Non-image result → stream only explanation text
+                stage2_model = selected_model
+                async for ev in _call_llm_stage2_stream(
+                    request_id=request_id,
+                    tool_name=last_tool_name or "",
+                    tool_args=last_args or {},
+                    tool_output=last_result,
+                    model=stage2_model,
+                    system_prompt=STAGE2_SYSTEM_PROMPT,
+                    user_msg=user_msg,
+                ):
+                    yield ev
+
+                final_payload = {
+                    "role": "assistant",
+                    "type": "final",
+                    "content": "(see streamed explanation)",
+                    "trace_id": request_id,
+                }
+                yield _sse_event("done", final_payload)
+                return
+
+            # NO TOOL → direct answer (no streaming benefits)
+            direct = {
+                "role": "assistant",
+                "type": "final",
+                "content": first_msg.content or "",
+                "trace_id": request_id,
+            }
+            yield _sse_event("done", direct)
+
+        except Exception as e:
+            yield _sse_event("error", {"message": str(e)})
+
+    return StreamingResponse(_gen(), media_type="text/event-stream")
+
 
 
 # ============================================================
