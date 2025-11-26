@@ -204,6 +204,16 @@ def _builtin_save_image(st: ExecState, image_base64: str, name: str):
     return {"saved": name}
 
 
+def _builtin_count(st: ExecState, table: pd.DataFrame, column: Optional[str] = None, **_):
+    """
+    Returns the total number of rows if column is None.
+    Or number of non-null values in `column`.
+    """
+    if column is None:
+        return int(len(table))
+    else:
+        return int(table[column].notna().sum())
+
 _BUILTIN_ATOMICS = {
     "load_participants": _builtin_load_participants,
     "inline_table": _builtin_inline_table,
@@ -211,7 +221,9 @@ _BUILTIN_ATOMICS = {
     "describe": _builtin_describe,
     "to_markdown": _builtin_to_markdown,
     "save_image": _builtin_save_image,
+    "count": _builtin_count,  
 }
+
 
 
 # ============================================================

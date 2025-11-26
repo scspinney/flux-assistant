@@ -173,6 +173,21 @@ ALL_OPS_META = {
         }
     },
 
+    "count": {
+        "description": "Count rows or non-null values in a column.",
+        "args": {
+            "table": {"required": True, "type": "table"},
+            "column": {"required": False, "type": "string"}
+        },
+        "example": {
+            "plan": [
+                {"op": "count", "args": {"table": "$participants"}, "assign": "n_rows"}
+            ],
+            "returns": {"vars": ["n_rows"]}
+        }
+    },
+
+
     # ==========================
     # LOGIC
     # ==========================
