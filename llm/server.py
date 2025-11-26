@@ -258,6 +258,11 @@ import executor
 import tools  # noqa: E402
 
 def _import_all_tools() -> Dict[str, str]:
+    """
+    Import all modules under tools/, but then hard-prune TOOL_REGISTRY
+    to enforce the DSL-only surface: keep ONLY executor_run exposed to the LLM.
+    (We still allow other modules to exist for internal use / imports.)
+    """
     out = {}
     p = Path(tools.__file__).parent
     for py in p.glob("*.py"):
@@ -268,6 +273,13 @@ def _import_all_tools() -> Dict[str, str]:
             out[py.name] = "ok"
         except Exception as e:
             out[py.name] = f"error:{e}"
+
+    # ---- DSL-only surface: keep just executor_run ----
+    keep = {"executor_run"}
+    for name in list(tools.TOOL_REGISTRY.keys()):
+        if name not in keep:
+            tools.TOOL_REGISTRY.pop(name, None)
+
     return out
 
 import_results = _import_all_tools()
@@ -453,110 +465,47 @@ User query:
     _INTENT_CACHE[key] = parsed
     return parsed
 
-
 def _is_visual_tool(name: str) -> bool:
     """
-    True if name corresponds to any atomic plotting tool.
+    Deprecated in DSL-only mode.
+    We no longer expose atomic plot_* tools at all,
+    so no function name should be considered a 'visual tool'.
     """
-    return name in {
-        "plot_hist",
-        "plot_count",
-        "plot_scatter",
-        "plot_line",
-        "plot_heatmap",
-    }
-
+    return False
 
 
 async def _eligible_tools(text: str, model_override: Optional[str] = None):
     """
-    Determine which tools are eligible for this turn.
-    Logic:
-      1) Block tools for conceptual/capability questions
-      2) Detect visualization intent (regex + classifier)
-      3) Filter by each tool's guard() function
-      4) Visualization → allow atomic plotting tools (+ executor_run)
-      5) Non-visual → allow all non-plot tools (+ executor_run)
+    DSL-only policy:
+      - Regardless of intent, the ONLY exposed tool is executor_run.
+      - We still compute a 'wants_visual' flag for prompt shaping and Stage-2,
+        but the model must always produce a plan for executor_run.
     """
-
-    # ------------------------------------------------------
-    # 1. Intent classification
-    # ------------------------------------------------------
+    # Intent classification (still useful for logging/telemetry)
     intent_obj = await _intent_classifier(text)
     intent = intent_obj.get("intent", "conceptual")
 
-    # ------------------------------------------------------
-    # 2. Block tools entirely for conceptual questions
-    # ------------------------------------------------------
-    if intent in {"conceptual", "capability_question"}:
-        return {}, False, {
-            "method": "intent_llm",
-            "intent": intent,
-            "visual": False
-        }
-
-    # ------------------------------------------------------
-    # 3. Visualization detection (regex sanity)
-    # ------------------------------------------------------
+    # Lightweight visualize detection to shape prompts (no gating)
     sanity = _regex_sanity(text or "")
-    wants_visual = bool(sanity and sanity[1])
+    regex_visual = bool(sanity and sanity[1])
 
-    # ------------------------------------------------------
-    # 4. Apply guard filters
-    # ------------------------------------------------------
+    schema_cols = [c["name"].lower() for c in _load_participants_schema(BIDS_ROOT)]
+    tokens = re.findall(r"[A-Za-z0-9_]+", (text or "").lower())
+    mentioned_cols = [t for t in tokens if t in schema_cols]
+    two_cols_visual = len(mentioned_cols) >= 2
+
+    wants_visual = regex_visual or two_cols_visual
+
+    # Expose ONLY executor_run if present
     allowed = {}
-    for name, meta in TOOL_REGISTRY.items():
-        guard = meta.get("guard")
-        if guard:
-            try:
-                if not guard({"BIDS_ROOT": str(BIDS_ROOT)}):
-                    continue
-            except Exception:
-                continue
-        allowed[name] = meta
+    if "executor_run" in TOOL_REGISTRY:
+        allowed["executor_run"] = TOOL_REGISTRY["executor_run"]
 
-    # ------------------------------------------------------
-    # 5. Visualization intent → expose atomic plot_* functions
-    # ------------------------------------------------------
-    if wants_visual:
-        visual_subset = {}
-
-        for name, meta in allowed.items():
-            # keep all atomic plot tools
-            if _is_visual_tool(name):
-                visual_subset[name] = meta
-
-        # executor_run is ALWAYS allowed as fallback
-        if "executor_run" in allowed:
-            visual_subset["executor_run"] = allowed["executor_run"]
-
-        return visual_subset, True, {
-            "method": "intent_llm + regex",
-            "intent": intent,
-            "visual": True,
-            "tools": list(visual_subset.keys())
-        }
-
-    # ------------------------------------------------------
-    # 6. Non-visual ops
-    # ------------------------------------------------------
-    op_subset = {}
-
-    for name, meta in allowed.items():
-        # skip atomic plotting functions
-        if _is_visual_tool(name):
-            continue
-        op_subset[name] = meta
-
-    # executor_run always stays
-    if "executor_run" in allowed:
-        op_subset["executor_run"] = allowed["executor_run"]
-
-    return op_subset, False, {
-        "method": "intent_llm",
+    return allowed, wants_visual, {
+        "method": "dsl_only",
         "intent": intent,
-        "visual": False,
-        "tools": list(op_subset.keys())
+        "visual": wants_visual,
+        "tools": list(allowed.keys()),
     }
 
 #=========================================================
@@ -786,43 +735,40 @@ def build_prompt(
     history: Optional[List[Dict[str, Any]]],
 ) -> List[Dict[str, str]]:
     """
-    Construct the full first-pass prompt for the model.
+    Construct the full first-pass prompt for the model (DSL-only).
 
-    Fixes:
-    - Removes latent-analysis headers from history.
-    - Removes all system messages from history replay.
-    - Removes corrupted image-history entries with missing fields.
-    - Ensures follow-up suggestion rules fire ONLY on natural-language turns.
-    - Ensures visualization enforcement messages are injected correctly.
+    Key changes for DSL-only mode:
+    - Enforce that the model ALWAYS calls executor_run with a valid plan.
+    - Do NOT mention or allow atomic plot_* tools.
+    - Keep latent-analysis header for logging (will be stripped from replay).
     """
 
     messages: List[Dict[str, str]] = []
 
-    # ------------------------------------------------------
-    # (A) Visualization enforcement (only when producing a plot)
-    # ------------------------------------------------------
-    if wants_visual and elig_tools:
+    # (A) DSL enforcement (applies whether or not it's a visual request)
+    if elig_tools:
         messages.append({
             "role": "system",
             "content": (
-                "The user is requesting a visualization.\n"
-                "You MUST call a visualization-capable tool (e.g., executor_run).\n\n"
-                "When producing executor_run tool calls for any visualization:\n"
-                "- ALWAYS include a top-level `returns` object.\n"
-                "- ALWAYS set: \"format\": \"images\"\n"
-                "- ALWAYS include all variables assigned by plotting ops in `vars`.\n"
-                "- NEVER omit `returns`.\n"
+                "You MUST call the single available tool: executor_run.\n"
+                "\n"
+                "Rules:\n"
+                "- ALWAYS output exactly one executor_run tool call (never plain text).\n"
+                "- The call MUST contain a valid DSL plan under the 'plan' argument.\n"
+                "- Visualization MUST be done using the DSL operations defined in ALL_OPS, "
+                "NOT atomic tools like plot_hist or plot_scatter.\n"
+                "- Typical DSL visualization ops include: hist, count, scatter, line, and heatmap.\n"
+                "- ALWAYS load tables first (e.g., load_participants → assign: participants).\n"
+                "- ALWAYS assign results to variable names (assign: ...).\n"
+                "- ALWAYS include a 'returns' section listing at least one variable to return.\n"
+                "- NEVER reference unknown op names such as plot_hist, plot_scatter, plot_line, etc.\n"
             ),
         })
 
-    # ------------------------------------------------------
     # (B) Core system prompt
-    # ------------------------------------------------------
     messages.append({"role": "system", "content": LLM_SYSTEM_PROMPT})
 
-    # ------------------------------------------------------
-    # (C) Follow-up-suggestion rules (only apply when NOT visual)
-    # ------------------------------------------------------
+    # (C) Follow-up-suggestion rules (still apply; executor_run only)
     messages.append({
         "role": "system",
         "content": (
@@ -834,9 +780,7 @@ def build_prompt(
         ),
     })
 
-    # ------------------------------------------------------
-    # (D) Atomic ops injection
-    # ------------------------------------------------------
+    # (D) Atomic ops (the DSL op registry)
     messages.append({
         "role": "system",
         "content": (
@@ -850,55 +794,33 @@ def build_prompt(
         ),
     })
 
-    # ------------------------------------------------------
     # (E) Participants schema / column-type hints
-    # ------------------------------------------------------
     messages.append({"role": "system", "content": cols_hint})
 
-    # ------------------------------------------------------
-    # (F) Latent-analysis header (assistant-role)
-    #
-    # AND removed on replay later.
-    # ------------------------------------------------------
+    # (F) Latent-analysis header (assistant-role; for logging only)
     messages.append({"role": "assistant", "content": latent_header})
 
-    # ------------------------------------------------------
-    # (G) Clean history before replaying
-    # ------------------------------------------------------
+    # (G) Clean history before replaying (strip latent/system/corrupt image entries)
     if history:
         cleaned_hist = []
         for h in history:
-
-            # Skip injected latent JSON blocks
             if (
                 h.get("role") == "assistant"
                 and isinstance(h.get("content"), str)
                 and h.get("content", "").lstrip().startswith("{\"latent_analysis\"")
             ):
                 continue
-
-            # Skip system entries entirely
             if h.get("role") == "system":
                 continue
-
-            # Skip corrupted image entries
             if h.get("type") == "image" and "image_base64" not in h:
                 continue
-
             cleaned_hist.append(h)
 
-        # Replay safe history
         for h in cleaned_hist:
-            # History entries are user or assistant messages only
             if "role" in h and "content" in h:
-                messages.append({
-                    "role": h["role"],
-                    "content": h["content"]
-                })
+                messages.append({"role": h["role"], "content": h["content"]})
 
-    # ------------------------------------------------------
     # (H) User message
-    # ------------------------------------------------------
     messages.append({"role": "user", "content": user_msg})
 
     return messages

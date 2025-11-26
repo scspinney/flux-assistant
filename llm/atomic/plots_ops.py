@@ -1,67 +1,154 @@
+# atomic/plots_ops.py
+
 from __future__ import annotations
+
 import base64
 import io
+from typing import Any, Dict
+
 import matplotlib.pyplot as plt
 import pandas as pd
 
+# Make thumbnails small (chat-friendly)
+THUMB_SIZE = (4, 3)     # inches
+DPI = 90                # small but readable
+
+def _fig_to_base64(fig):
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=DPI, bbox_inches="tight")
+    buf.seek(0)
+    enc = base64.b64encode(buf.read()).decode("utf-8")
+    plt.close(fig)
+    return enc
+
+
+# ============================================================
+# Atomic decorator
+# ============================================================
 def atomic(fn):
     fn.__atomic__ = True
     return fn
 
-def _encode_png(fig):
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=200, bbox_inches="tight")
-    buf.seek(0)
-    encoded = base64.b64encode(buf.getvalue()).decode("utf-8")
-    plt.close(fig)
-    return encoded
 
+# ============================================================
+# HISTOGRAM
+# ============================================================
 @atomic
-def plot_hist(*, table: pd.DataFrame, column: str, bins: int = 30, title: str | None = None):
-    fig, ax = plt.subplots()
-    data = table[column].dropna()
-    ax.hist(data, bins=bins, edgecolor="black")
-    ax.set_title(title or f"Histogram of {column}")
+def hist(table: pd.DataFrame, column: str,
+         bins: int = 30, title: str = None) -> Dict[str, Any]:
+
+    if column not in table.columns:
+        raise ValueError(f"column '{column}' not found")
+
+    fig, ax = plt.subplots(figsize=THUMB_SIZE)
+    table[column].dropna().hist(bins=bins, ax=ax)
     ax.set_xlabel(column)
-    ax.set_ylabel("Count")
-    return {"image_base64": _encode_png(fig)}
+    if title: ax.set_title(title)
 
-@atomic
-def plot_count(*, table: pd.DataFrame, column: str, title: str | None = None):
-    fig, ax = plt.subplots()
-    vc = table[column].value_counts(dropna=False)
-    vc.plot(kind="bar", ax=ax)
-    ax.set_title(title or f"Count plot of {column}")
-    ax.set_xlabel(column)
-    ax.set_ylabel("Frequency")
-    return {"image_base64": _encode_png(fig)}
+    return {"image_base64": _fig_to_base64(fig)}
 
+
+# ============================================================
+# SCATTER
+# ============================================================
 @atomic
-def plot_scatter(*, table: pd.DataFrame, x: str, y: str, title: str | None = None):
-    fig, ax = plt.subplots()
-    ax.scatter(table[x], table[y], alpha=0.6)
+def scatter(table: pd.DataFrame,
+            x: str, y: str,
+            title: str = None) -> Dict[str, Any]:
+
+    if x not in table.columns:
+        raise ValueError(f"x column '{x}' not found")
+    if y not in table.columns:
+        raise ValueError(f"y column '{y}' not found")
+
+    fig, ax = plt.subplots(figsize=THUMB_SIZE)
+    ax.scatter(table[x], table[y], s=14, alpha=0.7)
     ax.set_xlabel(x)
     ax.set_ylabel(y)
-    ax.set_title(title or f"{x} vs {y}")
-    return {"image_base64": _encode_png(fig)}
+    if title: ax.set_title(title)
 
+    return {"image_base64": _fig_to_base64(fig)}
+
+
+# ============================================================
+# COUNT PLOT  (bar chart of categorical)
+# ============================================================
 @atomic
-def plot_line(*, table: pd.DataFrame, x: str, y: str, title: str | None = None):
-    fig, ax = plt.subplots()
+def countplot(table: pd.DataFrame, column: str,
+              title: str = None) -> Dict[str, Any]:
+
+    if column not in table.columns:
+        raise ValueError(f"column '{column}' not found")
+
+    vc = table[column].value_counts(dropna=False)
+
+    fig, ax = plt.subplots(figsize=THUMB_SIZE)
+    vc.plot(kind="bar", ax=ax)
+    ax.set_xlabel(column)
+    ax.set_ylabel("count")
+    if title: ax.set_title(title)
+
+    return {"image_base64": _fig_to_base64(fig)}
+
+
+# ============================================================
+# LINE PLOT
+# ============================================================
+@atomic
+def lineplot(table: pd.DataFrame, x: str, y: str,
+             title: str = None) -> Dict[str, Any]:
+
+    if x not in table.columns:
+        raise ValueError(f"x column '{x}' not found")
+    if y not in table.columns:
+        raise ValueError(f"y column '{y}' not found")
+
+    fig, ax = plt.subplots(figsize=THUMB_SIZE)
     ax.plot(table[x], table[y])
     ax.set_xlabel(x)
     ax.set_ylabel(y)
-    ax.set_title(title or f"{x} vs {y}")
-    return {"image_base64": _encode_png(fig)}
+    if title: ax.set_title(title)
 
+    return {"image_base64": _fig_to_base64(fig)}
+
+
+# ============================================================
+# HEATMAP
+# ============================================================
 @atomic
-def plot_heatmap(*, table: pd.DataFrame, columns: list[str], title: str | None = None):
-    try:
-        import seaborn as sns
-    except Exception:
-        raise RuntimeError("seaborn is required for plot_heatmap but is not installed.")
-    fig, ax = plt.subplots()
-    corr = table[columns].corr()
-    sns.heatmap(corr, annot=False, cmap="viridis", ax=ax)
-    ax.set_title(title or "Heatmap")
-    return {"image_base64": _encode_png(fig)}
+def heatmap(table: pd.DataFrame,
+            cols: list[str] = None,
+            title: str = None) -> Dict[str, Any]:
+
+    if cols is None:
+        df = table.select_dtypes(include="number")
+    else:
+        for c in cols:
+            if c not in table.columns:
+                raise ValueError(f"column '{c}' not found")
+        df = table[cols]
+
+    corr = df.corr()
+
+    fig, ax = plt.subplots(figsize=THUMB_SIZE)
+    cax = ax.imshow(corr, cmap="viridis")
+    fig.colorbar(cax)
+    ax.set_xticks(range(len(corr.columns)))
+    ax.set_yticks(range(len(corr.columns)))
+    ax.set_xticklabels(corr.columns, rotation=45, ha="right")
+    ax.set_yticklabels(corr.columns)
+    if title: ax.set_title(title)
+
+    return {"image_base64": _fig_to_base64(fig)}
+
+
+# ============================================================
+# Export registry
+# ============================================================
+ATOMIC_OPS = {
+    "hist": hist,
+    "scatter": scatter,
+    "countplot": countplot,
+    "lineplot": lineplot,
+    "heatmap": heatmap,
+}
