@@ -15,3 +15,4 @@ matplotlib
 pybids==0.15.2
 duckdb
 seaborn
+requests
